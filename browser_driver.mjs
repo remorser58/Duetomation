@@ -796,7 +796,7 @@ export async function startDuetWatch({ token, channel, identity }) {
   const roots = new Map();
   state.stop = () => controller.abort();
   globalThis.__private2apiWatch = state;
-  let settle;
+  let settle, rejection;
   const initial = new Promise(resolve => { settle = resolve; });
   const timer = setTimeout(() => { controller.abort(); settle(false); }, 5000);
   void (async () => {
@@ -804,7 +804,10 @@ export async function startDuetWatch({ token, channel, identity }) {
       const response = await fetch('/v1/code/channels/' + channel + '/messages/stream?from=tail', {
         headers: { 'x-organization-uuid': identity.organization, 'anthropic-version': '2023-06-01', accept: 'text/event-stream' },
         credentials: 'include', cache: 'no-store', signal: controller.signal });
-      if (!response.ok || !response.body || !response.headers.get('content-type')?.includes('event-stream')) throw new Error('stream');
+      if (!response.ok || !response.body || !response.headers.get('content-type')?.includes('event-stream')) {
+        rejection = { httpStatus: response.status, retryAfter: response.headers.get('retry-after') };
+        return;
+      }
       const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = '';
       for (;;) {
         const { value, done } = await reader.read(); if (done) break;
@@ -832,7 +835,7 @@ export async function startDuetWatch({ token, channel, identity }) {
     finally { state.closed = true; clearTimeout(timer); settle(false); }
   })();
   const ok = await initial;
-  return { ok: ok && !state.active && !state.closed };
+  return { ok: ok && !state.active && !state.closed, ...rejection };
 }
 
 export function readDuetWatch(token) {
@@ -950,7 +953,7 @@ export async function duetSnapshot({ channel, streamMs = 2500, readActivity = tr
   if ((!watch || watch.closed) && openActivity) {
     const controller = new AbortController(); let settle;
     const made = { channel, organization, roots: new Map(), seen: false, settled: false, closed: false, limited: false,
-      openedAt: Date.now(), heardAt: Date.now() };
+      retryAfter: null, openedAt: Date.now(), heardAt: Date.now() };
     made.first = new Promise(resolve => { settle = resolve; });
     made.stop = () => { made.closed = true; controller.abort(); settle(); };
     // The stream starts with the current activity, which is complete once another event follows or streamMs pass.
@@ -961,6 +964,7 @@ export async function duetSnapshot({ channel, streamMs = 2500, readActivity = tr
         const r = await fetch('/v1/code/channels/' + channel + '/messages/stream?from=tail', {
           headers: { ...headers, accept: 'text/event-stream' }, credentials: 'include', cache: 'no-store', signal: controller.signal });
         made.limited = r.status === 429;
+        if (made.limited) made.retryAfter = r.headers.get('retry-after');
         if (!r.ok || !r.body || !r.headers.get('content-type')?.includes('event-stream')) return;
         const reader = r.body.getReader(); const decoder = new TextDecoder(); let buffer = '';
         for (;;) {
@@ -992,6 +996,7 @@ export async function duetSnapshot({ channel, streamMs = 2500, readActivity = tr
   const ids = new Set(items.map(item => item.id));
   const working = live ? [...watch.roots].some(([root, on]) => on && (!root || ids.has(root))) : null;
   return { code: 'ok', items, working, activity: live ? 'live' : watch?.limited ? 'limited' : 'unavailable', opened,
+    ...(watch?.limited ? { httpStatus: 429, retryAfter: watch.retryAfter } : {}),
     identity: { organization, owner: record.membership.account_id }, channel };
 }
 
@@ -1036,11 +1041,11 @@ export class BrowserDriver {
     if (facts.quota) throw fail('quota_exhausted');
     return facts;
   }
-  async duet(readActivity = true, channel = this.config.channel) {
+  async duet(readActivity = true, channel = this.config.channel, openActivity = Date.now() >= this.activityAt) {
     if (!channel) throw fail('browser_channel_required');
     const facts = await this.facts();
     if (new URL(facts.href).pathname.replace(/\/$/, '') !== '/duet/' + channel) throw fail('browser_channel_changed');
-    const snapshot = await this.page.evaluate(duetSnapshot, { channel, readActivity, openActivity: Date.now() >= this.activityAt }, 22000);
+    const snapshot = await this.page.evaluate(duetSnapshot, { channel, readActivity, openActivity }, 22000);
     if (!snapshot || snapshot.code !== 'ok') throw fail(snapshot?.code || 'browser_page_changed');
     if (snapshot.opened) {
       // A stream may be replaced after a short gap. A refused one waits longer before each further attempt.
@@ -1093,6 +1098,37 @@ export class BrowserDriver {
       return this.details(state.generating || state.approval ? 'browser_provider_busy' : 'ready', !state.generating && !state.approval);
     } catch (error) { return this.details(codeOf(error)); }
   }
+  async prepareDuet(token, until) {
+    // Only read-only stream setup may retry. Never restart a turn or replay input.
+    const deadline = Math.min(until, Date.now() + 10000);
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const base = await this.duet(true, this.config.channel, attempt > 1 || Date.now() >= this.activityAt);
+        if (base.working === true) throw fail(activityCode(base.working));
+        if (base.working !== false) {
+          if (base.activity === 'limited') {
+            throw Object.assign(fail('browser_activity_rate_limited'),
+              { httpStatus: 429, ...(base.retryAfter ? { retryAfter: base.retryAfter } : {}) });
+          }
+          throw fail(activityCode(base.working));
+        }
+        const watch = await this.page.evaluate(startDuetWatch,
+          { token, channel: this.config.channel, identity: base.identity }, 7000);
+        if (watch?.ok) return base;
+        throw Object.assign(fail(watch?.httpStatus === 429 ? 'browser_activity_rate_limited' : 'browser_activity_unavailable'),
+          { ...(Number.isInteger(watch?.httpStatus) ? { httpStatus: watch.httpStatus } : {}),
+            ...(watch?.retryAfter ? { retryAfter: watch.retryAfter } : {}) });
+      } catch (error) {
+        if (error?.httpStatus !== 429 || attempt >= 3) throw error;
+        const value = typeof error.retryAfter === 'string' ? error.retryAfter.trim() : '';
+        const requested = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+        const delay = Math.max(1000 * 2 ** (attempt - 1), Number.isFinite(requested) ? Math.max(0, requested) : 0);
+        if (Date.now() + delay >= deadline) throw error;
+        await sleep(delay);
+        if (this.closed || Date.now() >= deadline) throw error;
+      }
+    }
+  }
   async ask(id, prompt, seconds) {
     if (this.busy || this.closed) return { outcome: 'failed', output: null, code: 'browser_busy' };
     if (typeof id !== 'string' || !/^[A-Za-z0-9._:-]{1,96}$/.test(id) || !bounded(prompt, 49152) || !prompt.trim() || prompt.includes('\0') ||
@@ -1118,20 +1154,18 @@ export class BrowserDriver {
       }
       if (facts.draft) throw fail('browser_draft_present');
       let base;
+      watchToken = randomUUID();
       if (this.config.provider === 'duetomation') {
-        base = await this.duet();
-        if (base.working !== false) throw fail(activityCode(base.working));
+        base = await this.prepareDuet(watchToken, until);
       } else {
         base = await this.page.evaluate(museSnapshot);
         if (new URL(base.href).pathname.replace(/\/$/, '') !== '/thread/new' || base.userCount || base.agentCount || base.generating || base.approval) {
           throw fail('browser_fresh_thread_unverified');
         }
+        const watched = await this.page.evaluate(startMuseWatch, { token: watchToken });
+        if (!watched?.ok) throw fail('browser_activity_unavailable');
       }
-      watchToken = randomUUID();
-      const watched = this.config.provider === 'duetomation' ?
-        await this.page.evaluate(startDuetWatch, { token: watchToken, channel: this.config.channel, identity: base.identity }, 7000) :
-        await this.page.evaluate(startMuseWatch, { token: watchToken });
-      if (!watched?.ok) throw fail('browser_activity_unavailable');
+      remaining();
       const filled = await this.page.evaluate(compose, { provider: this.config.provider, prompt });
       if (!filled?.ok) throw fail(filled?.code || 'browser_composer_changed');
       while (true) {
@@ -1141,8 +1175,11 @@ export class BrowserDriver {
       }
       if (this.config.provider === 'duetomation') {
         // Re-check the channel after typing and immediately before crossing the fence.
-        base = await this.duet();
-        if (base.working !== false) throw fail(activityCode(base.working));
+        // Use the continuous watch rather than opening another stream after typing.
+        base = await this.duet(false);
+        const watch = await this.page.evaluate(readDuetWatch, watchToken);
+        if (!watch?.connected || watch.closed || watch.error) throw fail('browser_activity_disconnected');
+        if (watch.active !== false) throw fail('browser_provider_busy');
       }
       unsent(); await this.inSight();
       this.receipts.save(id, prompt, 'click_started');
@@ -1164,7 +1201,8 @@ export class BrowserDriver {
       let code = codeOf(error);
       // A turn that ran out of time in a window that shows nowhere stopped there, not at the provider.
       if (code === 'browser_turn_timeout' && !this.closed) { try { if (await this.page.unseen?.()) code = 'browser_window_hidden'; } catch {} }
-      return { outcome: attempted ? 'uncertain' : ['login_required', 'quota_exhausted'].includes(code) ? code : 'failed', output: null, code };
+      return { outcome: attempted ? 'uncertain' : ['login_required', 'quota_exhausted'].includes(code) ? code : 'failed',
+        output: null, code, ...(Number.isInteger(error?.httpStatus) ? { httpStatus: error.httpStatus } : {}) };
     } finally {
       if (watchToken) { try { await this.page.evaluate(stopWatch, watchToken, 1000); } catch {} }
       try { await this.page.settle?.(); } catch {}

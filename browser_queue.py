@@ -150,7 +150,9 @@ class BrowserRunner:
             seen = self.db.arrivals()
             try:
                 worked = self.once()
-                delay = self.BUSY if worked else self.IDLE
+                # Each Duet readiness probe opens a channel activity stream.
+                idle = 15 if self.provider == "duetomation" else self.IDLE
+                delay = self.BUSY if worked else idle
             except Problem as exc:
                 self._set({"ready": False, "code": exc.code, "provider": self.provider})
                 delay = self.IDLE

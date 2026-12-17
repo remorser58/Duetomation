@@ -169,6 +169,66 @@ test('Duet excludes stale replies and pins channel owner before its single click
   assert.equal((await driver.status()).account_identity_verified, true);
 });
 
+test('Duet honors stream Retry-After before input and sends exactly once', async t => {
+  const { driver, page } = fakeDriver(t, 'duetomation');
+  const evaluate = page.evaluate.bind(page);
+  const starts = [];
+  page.evaluate = async (fn, args) => {
+    if (fn === startDuetWatch) {
+      starts.push(Date.now());
+      if (starts.length === 1) return { ok: false, httpStatus: 429, retryAfter: '2' };
+    }
+    if (fn === compose) assert.equal(starts.length, 2);
+    return evaluate(fn, args);
+  };
+  assert.equal((await driver.ask('job', 'fixture prompt', 8)).outcome, 'completed');
+  assert.equal(starts.length, 2);
+  assert.ok(starts[1] - starts[0] >= 1990);
+  assert.equal(page.calls.filter(name => name === 'compose').length, 1);
+  assert.equal(page.clicks, 1);
+});
+
+test('Duet bounds snapshot throttling and never types on exhaustion or excessive Retry-After', async t => {
+  for (const [retry, expected] of [['1', 3], ['60', 1]]) {
+    const { driver, page } = fakeDriver(t, 'duetomation');
+    const evaluate = page.evaluate.bind(page);
+    let streams = 0;
+    const context = pageContext(async url => {
+      if (url === '/api/organizations') return Response.json([{ uuid: 'fixture-org' }]);
+      if (url.includes('/timeline?')) return Response.json({ data: [] });
+      if (url.includes('/messages/stream')) {
+        streams++;
+        return new Response(null, { status: 429, headers: { 'Retry-After': retry } });
+      }
+      return Response.json({ channel: { id: 'chan_12345678', visibility: 'private',
+        membership: { role: 'owner', account_id: 'owner' }, members: [], guests: [], agent_id: 'assistant' } });
+    });
+    page.evaluate = (fn, args) => fn === duetSnapshot ? inPage(context, fn, args) : evaluate(fn, args);
+    assert.deepEqual(await driver.ask('job', 'fixture prompt', 15), {
+      outcome: 'failed', output: null, code: 'browser_activity_rate_limited', httpStatus: 429 });
+    assert.equal(streams, expected);
+    assert.equal(page.calls.includes('compose'), false);
+    assert.equal(page.clicks, 0);
+  }
+});
+
+test('Duet requires a connected idle watch after typing and never retries a possible send', async t => {
+  for (const [state, expected, clicks] of [[{ active: true }, 'failed', 0],
+    [{ closed: true }, 'failed', 0], [{}, 'uncertain', 1]]) {
+    const { driver, page } = fakeDriver(t, 'duetomation');
+    const evaluate = page.evaluate.bind(page);
+    page.evaluate = async (fn, args) => {
+      const result = await evaluate(fn, args);
+      if (fn === readDuetWatch) return { ...result, ...state };
+      if (fn === sendReady && args.click) throw Object.assign(new Error('lost'), { httpStatus: 429 });
+      return result;
+    };
+    assert.equal((await driver.ask('job', 'fixture prompt', 5)).outcome, expected);
+    assert.equal(page.calls.filter(name => name === 'startDuetWatch').length, 1);
+    assert.equal(page.clicks, clicks);
+  }
+});
+
 test('Duet identifies the same owner across organizations without returning the account ID', async t => {
   const statuses = [];
   for (const [organization, owner] of [['one', 'first'], ['two', 'first'], ['two', 'second']]) {
