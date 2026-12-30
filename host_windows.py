@@ -9,6 +9,7 @@ the system itself ends when the last handle to it is gone.
 import contextlib
 import ctypes
 from ctypes import wintypes
+from encodings.aliases import aliases
 import errno
 import functools
 import io
@@ -904,9 +905,10 @@ def launcher(name, python, script):
         # cmd reads each line in the code page its console has by then. So the console is on UTF-8 for the
         # two paths only, as in the activate.bat of a Python venv, and back on its own page for the program.
         page = '"%SystemRoot%\\System32\\chcp.com"'
+        utf8 = next(name[2:] for name, codec in aliases.items() if name.startswith("cp") and codec == "utf_8")
         lines = ["@echo off", "setlocal DisableDelayedExpansion",
                  f"for /f \"tokens=2 delims=:.\" %%p in ('{page}') do set \"_launch_page=%%p\"",
-                 f"{page} 65001 >nul", f'set "_launch_python={python}"', f'set "_launch_script={script}"',
+                 f"{page} {utf8} >nul", f'set "_launch_python={python}"', f'set "_launch_script={script}"',
                  f"{page} %_launch_page% >nul", '"%_launch_python%" -B "%_launch_script%" %*']
     return name + ".cmd", "\r\n".join([*lines, ""]).encode("utf-8")
 

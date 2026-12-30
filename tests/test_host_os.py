@@ -461,6 +461,16 @@ class ProcessTests(HostCase):
             self.assertFalse(note.exists())
             tree.stop(idle=False)
         self.assertTrue(support.until(note.exists), "the detached command went down with the tree")
+        if WINDOWS:
+            # The venv launcher also holds the working directory until the interpreter exits.
+            def released():
+                try:
+                    self.home.rename(self.temp / "released")
+                except PermissionError:
+                    return False
+                return True
+
+            self.assertTrue(support.until(released), "the detached command still holds its working directory")
 
     def test_a_full_pipe_can_be_given_up_and_a_quiet_one_waited_for(self):
         deaf = support.python("import time\nprint('up',flush=True)\ntime.sleep(60)\n")
