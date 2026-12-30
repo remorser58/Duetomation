@@ -8,13 +8,13 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-import stat
 import sys
 import tempfile
 import webbrowser
 
 import client
 import config
+import host_os
 import omp_profile
 import server
 
@@ -59,16 +59,22 @@ def cli():
     return a
 
 
-def verify_file(path):
-    info = path.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-            or info.st_mode & 0o077 or info.st_nlink != 1):
-        raise SystemExit("본인 전용 일반 파일만 사용하세요. 링크는 허용하지 않습니다.")
+def read_fragment(path):
+    try:
+        return host_os.read_private(path, 131072)[0]
+    except host_os.NotPrivate as exc:
+        raise SystemExit(str(exc)) from None
 
 
-# Connector specs that earlier releases generated (0.2.0 through 0.4.0): the SHA-256 of each canonical form,
+# Connector specs that earlier releases generated (0.2.0 through 0.7.0): the SHA-256 of each canonical form,
 # with its host written as HOST. These, and what this release generates, are replaced without asking.
 EARLIER = frozenset((
+    "5145ac348bbf2e64ca2e8d27594eb82f591fe5f642cc1240d2ba011791f2e2d0",
+    "6f2e06363f4bccce797071dfa306f55b9893b0ef3b0119854065fe868030f265",
+    "5673e3587692893deb0f40312477a473008fa659486783ce6cf30ff0ca841da8",
+    "5cae3f0cc44b1a353e6aa6a205a32ad8868dfefa1575f4fb345f4cec01e8922f",
+    "38a46dfcd992c53e43b7bf9779c6fa2384e68521065db798590d139480625c6e",
+    "8e11c04acb28fc885f66e087940a955980afd76eda1098f910f34834ff1108f7",
     "37e72223ba4a180e25a970fdf920ce6242dec04765c1eb3d5208f8219773da0a",
     "5885a16ef6fb920f2b718c37a0a3ab8dd994c53775178a28efeebb63e38712ab",
     "c6c0887fef823cb905737a0b8b624633524be4e5a28a2ec8d96b07160c038310",
@@ -89,11 +95,8 @@ def fragment_update(path, data, *, preserve=False, alternates=()):
     makes). preserve keeps the saved host."""
     if not os.path.lexists(path):
         return True, None
-    verify_file(path)
     try:
-        if path.stat().st_size > 131072:
-            raise ValueError
-        raw = path.read_bytes()
+        raw = read_fragment(path)
         old = client.decode(raw)
         forms = [data]
         if path.name != "omp.json":
@@ -124,21 +127,22 @@ def fragment_update(path, data, *, preserve=False, alternates=()):
 
 
 def publish(path, data, previous):
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as f:
-        try:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-            if previous is None:
-                os.link(f.name, path)
-            else:
-                verify_file(path)
-                if path.read_bytes() != previous:
-                    raise SystemExit("설정이 변경되어 덮어쓰지 않았습니다.")
-                os.replace(f.name, path)
-        finally:
-            Path(f.name).unlink(missing_ok=True)
+    temp = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", newline="\n", delete=False)
+    try:
+        with temp:
+            json.dump(data, temp, ensure_ascii=False, indent=2)
+            temp.write("\n")
+            temp.flush()
+            os.fsync(temp.fileno())
+        if previous is None:
+            os.link(temp.name, path)
+        else:
+            if read_fragment(path) != previous:
+                raise SystemExit("설정이 변경되어 덮어쓰지 않았습니다.")
+            host_os.replace_file(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
+    host_os.sync_folder(path.parent)
 
 
 def prepare(home, host, profiled=False):
@@ -150,8 +154,6 @@ def prepare(home, host, profiled=False):
             raise SystemExit(str(exc)) from None
     server.private(home)
     lock = home / "server.lock"
-    if os.path.lexists(lock):
-        verify_file(lock)
     with server.instance(home):
         path = home / "jobs.sqlite3"
         staging = omp_profile.STAGING
@@ -232,6 +234,7 @@ def check():
 
 
 def main():
+    host_os.utf8_streams()
     args = cli()
     os.environ[ENV+"_PORT"] = str(args.port)
     if args.check:
@@ -263,7 +266,8 @@ def main():
         return
     if args.open and not webbrowser.open(ACCOUNT, new=2):
         print("브라우저에서 위 계정 주소를 직접 여세요.")
-    print(f"종료는 Ctrl+C, 상태 확인은 python3 -B connect.py --check --port {args.port}", flush=True)
+    check_command = host_os.command("-B", "connect.py", "--check", "--port", str(args.port))
+    print(f"종료는 Ctrl+C, 상태 확인은 {check_command}", flush=True)
     sys.argv = [server.__file__, *opts]
     server.main()
 
