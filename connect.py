@@ -12,6 +12,7 @@ import sys
 import tempfile
 import webbrowser
 
+import api_product
 import client
 import config
 import host_os
@@ -21,7 +22,6 @@ import server
 
 MODEL, = server.MODELS
 ENV = MODEL.upper()
-PORT, WORKER = 8087, 8088
 ACCOUNT = "https://claude.ai/settings/usage"
 
 
@@ -40,10 +40,13 @@ def cli():
     p.add_argument("--open", action="store_true", help="실행 시 공식 계정 페이지를 브라우저에서 엽니다.")
     p.add_argument("--omp-profile", action="store_true",
                    help="server.py omp-profile build로 만든 OMP 프로필을 작업마다 함께 전달합니다.")
-    p.add_argument("--port", type=int, default=os.getenv(ENV+"_PORT", str(PORT)))
-    p.add_argument("--worker-port", type=int, default=os.getenv(ENV+"_WORKER_PORT", str(WORKER)))
+    p.add_argument("--port", type=int, default=os.getenv(ENV + "_PORT"))
+    p.add_argument("--worker-port", type=int, default=os.getenv(ENV + "_WORKER_PORT"))
     p.add_argument("--host", type=str.lower, help="이미 운영 중인 HTTPS 프록시의 DNS 이름")
     a = p.parse_args()
+    a.home = Path(os.getenv(ENV + "_HOME") or server.DEFAULT_HOME).expanduser().absolute()
+    if a.port is None or (a.worker_port is None and not a.check):
+        api_product.listener_ports(a, api_product.read_config(a.home))
     if a.open and (a.check or a.prepare):
         p.error("--open은 서버를 시작할 때만 사용하세요.")
     if not 1 <= a.port <= 65535:
@@ -241,13 +244,12 @@ def main():
         check()
         return
     os.umask(0o077)
-    home = Path(os.getenv(ENV+"_HOME") or server.DEFAULT_HOME).expanduser().absolute()
+    home = args.home
     first_setup = prepare(home, args.host, args.omp_profile)
     print("OMP 설정 조각", home / "omp.json")
     print("계정 확인", ACCOUNT)
     print("Duet 앱  https://claude.ai/duet")
     if first_setup:
-        import api_product
         api_product.nudge_star_once(True)
     opts = ["serve", "--require-idle", "--port", str(args.port), "--worker-port", str(args.worker_port)]
     if args.omp_profile:
