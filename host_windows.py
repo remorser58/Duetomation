@@ -67,7 +67,6 @@ _kernel = _library("kernel32", {
     "ReleaseMutex": (_BOOL, _HANDLE),
     "SetFileInformationByHandle": (_BOOL, _HANDLE, ctypes.c_int, _POINTER, _DWORD),
     "SetInformationJobObject": (_BOOL, _HANDLE, ctypes.c_int, _POINTER, _DWORD),
-    "TerminateJobObject": (_BOOL, _HANDLE, wintypes.UINT),
     "TerminateProcess": (_BOOL, _HANDLE, wintypes.UINT),
     "WaitForSingleObject": (_DWORD, _HANDLE, _DWORD),
 }, use_last_error=True)
@@ -182,6 +181,7 @@ def _identity(handle):
 
 def _reach(name, folder, access, options, disposition=_EXISTING, security=None):
     """Like _handle, and never a link."""
+    access |= _READ_ATTRIBUTES  # they say whether it is one
     handle = _handle(name, folder, access, options | _ENTRY_ITSELF, disposition, security)
     try:
         linked, provided = _reparse(handle)
@@ -218,9 +218,8 @@ def open(path, flags, mode=0o777, *, dir_fd=None):
     """os.open for the ways this program opens a folder or a file. A new file takes the access list its
     folder hands down."""
     if flags & O_DIRECTORY:
-        return _descriptor(_reach(path, _at(dir_fd), _LIST | _TRAVERSE | _READ_ATTRIBUTES | _READ_ACCESS_LIST,
-                                  _FOLDER))
-    access = {os.O_RDONLY: _READ, os.O_WRONLY: _WRITE | _READ_ATTRIBUTES,
+        return _descriptor(_reach(path, _at(dir_fd), _LIST | _TRAVERSE | _READ_ACCESS_LIST, _FOLDER))
+    access = {os.O_RDONLY: _READ, os.O_WRONLY: _WRITE,
               os.O_RDWR: _READ | _WRITE}[flags & (os.O_WRONLY | os.O_RDWR)]
     if not flags & os.O_CREAT:
         return _descriptor(_reach(path, _at(dir_fd), access, _NO_FOLDER))
@@ -539,7 +538,7 @@ def _opened(path, access):
 
 def check_private(path):
     """The status of a file, when it is a regular one with a single name that only its owner can open."""
-    fd = _opened(path, _READ_ATTRIBUTES | _READ_ACCESS_LIST)
+    fd = _opened(path, _READ_ACCESS_LIST)
     try:
         return _require_private(path, _at(fd), os.fstat(fd))
     finally:
@@ -559,7 +558,7 @@ def read_private(path, limit):
 def create_private(path):
     """A descriptor to write a new private file. FileExistsError when the name is taken."""
     with _private_access("") as descriptor:
-        return _descriptor(_reach(path, None, _WRITE | _READ_ATTRIBUTES, _NO_FOLDER, _NEW, descriptor))
+        return _descriptor(_reach(path, None, _WRITE, _NO_FOLDER, _NEW, descriptor))
 
 
 def copy_access(fd, name, info, *, dir_fd):
@@ -683,14 +682,25 @@ def _members(job):
     return list(found.ids[:found.listed])
 
 
-def _emptied(job, keep=()):
-    """Wait until only the processes named in keep are left in a job, at most five seconds."""
+def _end(job, keep=None):
+    """End every process of a job but keep, and wait until they have let go of their files, at most five seconds.
+
+    A job stops listing a process before the process has closed what it held open. Only its handle tells."""
     until = time.monotonic() + 5
-    while any(process not in keep for process in _members(job)):
-        if time.monotonic() >= until:
-            return False
-        time.sleep(.01)
-    return True
+    while time.monotonic() < until:
+        ending = []
+        for process in _members(job):
+            handle = process != keep and _kernel.OpenProcess(0x1 | 0x1000 | _WAIT, False, process)  # terminate, query
+            if handle:
+                ending.append(handle)
+        if not ending:
+            return
+        for handle in ending:
+            still = _BOOL()  # the ID may belong to a new process by now
+            if _kernel.IsProcessInJob(handle, job, ctypes.byref(still)) and still:
+                _kernel.TerminateProcess(handle, 1)
+                _kernel.WaitForSingleObject(handle, max(0, int((until - time.monotonic()) * 1000)))
+            _kernel.CloseHandle(handle)
 
 
 class Tree(subprocess.Popen):
@@ -727,12 +737,11 @@ class Tree(subprocess.Popen):
                 self.stdin.close()
             with contextlib.suppress(subprocess.TimeoutExpired):
                 self.wait(timeout=4)
-        _kernel.TerminateJobObject(self._job, 1)
-        if self.poll() is None:  # stopped before it joined the job
+        with contextlib.suppress(PermissionError):  # it is on its way out by itself
             self.kill()
         with contextlib.suppress(subprocess.TimeoutExpired):
             self.wait(timeout=5)
-        _emptied(self._job)
+        _end(self._job)
         _kernel.CloseHandle(self._job)
         self._job = None
 
@@ -742,15 +751,7 @@ def _supervise(job, lock, argv):
     with Lock(lock, part=1):
         _check(_kernel.AssignProcessToJobObject(job, _kernel.GetCurrentProcess()))
         subprocess.Popen(argv, stdin=sys.stdin, stdout=sys.stdout, stderr=subprocess.DEVNULL).wait()
-        for process in _members(job):
-            handle = _kernel.OpenProcess(0x1 | 0x1000, False, process)  # terminate, query
-            if handle and process != os.getpid():
-                still = _BOOL()  # the ID may belong to a new process by now
-                if _kernel.IsProcessInJob(handle, job, ctypes.byref(still)) and still:
-                    _kernel.TerminateProcess(handle, 1)
-            if handle:
-                _kernel.CloseHandle(handle)
-        _emptied(job, keep=(os.getpid(),))
+        _end(job, keep=os.getpid())
     return 0
 
 
@@ -884,18 +885,18 @@ def command(*arguments):
 
 def launcher(name, python, script):
     """The file name and the bytes of a command that runs a script with this interpreter."""
-    def written(path):
-        # cmd reads this file in the code page of its console. A variable keeps the account's name, the
-        # usual place of other letters, out of it.
-        start = ""
-        if not path.isascii():
-            for variable in ("LOCALAPPDATA", "APPDATA", "USERPROFILE"):
-                folder = os.environ.get(variable, "").rstrip("\\")
-                if folder and os.path.normcase(path).startswith(os.path.normcase(folder) + "\\"):
-                    start, path = f"%{variable}%", path[len(folder):]
-                    break
-        return start + path.replace("%", "%%")
-    return name + ".cmd", f'@"{written(python)}" -B "{written(script)}" %*\r\n'.encode("oem")
+    python, script = python.replace("%", "%%"), script.replace("%", "%%")
+    if (python + script).isascii():
+        lines = [f'@"{python}" -B "{script}" %*']
+    else:
+        # cmd reads each line in the code page its console has by then. So the console is on UTF-8 for the
+        # two paths only, as in the activate.bat of a Python venv, and back on its own page for the program.
+        page = '"%SystemRoot%\\System32\\chcp.com"'
+        lines = ["@echo off", "setlocal DisableDelayedExpansion",
+                 f"for /f \"tokens=2 delims=:.\" %%p in ('{page}') do set \"_launch_page=%%p\"",
+                 f"{page} 65001 >nul", f'set "_launch_python={python}"', f'set "_launch_script={script}"',
+                 f"{page} %_launch_page% >nul", '"%_launch_python%" -B "%_launch_script%" %*']
+    return name + ".cmd", "\r\n".join([*lines, ""]).encode("utf-8")
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--supervise"]:

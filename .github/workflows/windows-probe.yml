@@ -32,3 +32,8 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -B -m unittest discover -s tests -p "test_host_os.py" -v
+      - name: In a virtual environment
+        if: runner.os == 'Windows'
+        run: |
+          python -m venv "$env:RUNNER_TEMP\v env"
+          & "$env:RUNNER_TEMP\v env\Scripts\python.exe" -B -m unittest discover -s tests -p "test_host_os.py"

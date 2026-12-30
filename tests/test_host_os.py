@@ -438,7 +438,8 @@ class ProcessTests(HostCase):
         note = self.home / "note"
         detached = ("import sys\nprint('up',flush=True)\nsys.stdin.read()\n"
                     "open(sys.argv[1],'w').close()\n")
-        source = ("const {spawn}=require('node:child_process');const [first,...rest]=" + json.dumps(host_os.DETACH) + ";"
+        source = ("const {spawn}=require('node:child_process');"
+                  "const [first,...rest]=" + json.dumps(host_os.DETACH) + ";"
                   "const child=spawn(first,[...rest,...process.argv.slice(1)],{stdio:['ignore','pipe','ignore','pipe'],"
                   "detached:true,windowsHide:true});child.stdout.once('data',()=>console.log('up'));"
                   "setInterval(()=>{},1000);")
@@ -514,26 +515,27 @@ class ComputerTests(HostCase):
 
     def test_an_installed_command_runs_from_every_shell(self):
         words = ["a b", "한글", "x=1&2"]
-        folders = {"plain": self.temp / "bin %1", "account": self.temp / "홍길동 Home" / "bin"}
-        for kind, folder in folders.items():
-            folder.mkdir(parents=True)
-            # The account's folder may have letters that the console's code page lacks.
-            account = {"USERPROFILE": str(folder.parent), "LOCALAPPDATA": "", "APPDATA": ""}
-            with mock.patch.dict(os.environ, account if WINDOWS and kind == "account" else {}):
-                path = self.install(folder)
-                for shell in support.shells():
-                    with self.subTest(kind=kind, shell=shell[0]):
-                        if shell[0] in ("powershell", "pwsh"):
-                            quoted = " ".join("'" + word + "'" for word in (str(path), *words[:2]))
-                            line, said = "& " + quoted + "; exit $LASTEXITCODE", words[:2]
-                        else:
-                            quoted = " ".join('"' + word + '"' for word in (str(path), *words))
-                            line, said = '"' + quoted + '"' if WINDOWS else quoted, words
-                        done = (subprocess.run(" ".join(shell) + " " + line, capture_output=True, timeout=60)
-                                if shell[0] == "cmd" else
-                                subprocess.run([*shell, line], capture_output=True, timeout=60))
-                        self.assertEqual((done.returncode, support.loads(done.stdout.decode("ascii"))),
-                                         (3, said), done.stderr)
+        # The second has letters that the console's code page may lack.
+        for folder in (self.temp.parent / "bin %1", self.temp / "홍길동 100%"):
+            folder.mkdir()
+            path = self.install(folder)
+            for shell in support.shells():
+                with self.subTest(folder=folder.name, shell=shell[0]):
+                    if shell[0] in ("powershell", "pwsh"):
+                        quoted = " ".join("'" + word + "'" for word in (str(path), *words[:2]))
+                        line, said = "& " + quoted + "; exit $LASTEXITCODE", words[:2]
+                    else:
+                        quoted = " ".join('"' + word + '"' for word in (str(path), *words))
+                        line, said = '"' + quoted + '"' if WINDOWS else quoted, words
+                    done = (subprocess.run(" ".join(shell) + " " + line, capture_output=True, timeout=60)
+                            if shell[0] == "cmd" else
+                            subprocess.run([*shell, line], capture_output=True, timeout=60))
+                    self.assertEqual((done.returncode, support.loads(done.stdout.decode("ascii"))),
+                                     (3, said), done.stderr)
+            if WINDOWS:  # the console still reads and writes in the code page it had
+                before, _, after = subprocess.run(f'cmd /d /s /c "chcp & "{path}" & chcp"', capture_output=True,
+                                                  timeout=60).stdout.strip().splitlines()
+                self.assertEqual(after, before)
 
     def test_a_printed_command_can_be_pasted(self):
         script = self.temp / "say.py"
