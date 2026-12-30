@@ -16,7 +16,6 @@ import msvcrt
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import socket
 import stat as _mode
@@ -32,7 +31,7 @@ __all__ = [
     "find_aside", "find_chromium", "folder_lock", "launcher", "link", "locked", "mkdir", "on_stop", "open", "plain",
     "private_directory", "project_root", "read_private", "readable", "rename_new", "replace", "replace_file",
     "rmdir", "scandir", "stat", "sync_folder", "top", "unlink", "usable_name", "utf8_streams", "wait_for_stop",
-    "write_pipe",
+    "which", "write_pipe",
 ]
 
 _BOOL, _DWORD, _HANDLE, _POINTER, _TEXT = (wintypes.BOOL, wintypes.DWORD, wintypes.HANDLE, ctypes.c_void_p,
@@ -142,6 +141,8 @@ def _handle(name, folder, access, options, disposition=_EXISTING, security=None)
     """A handle to one name in the open folder, or to an absolute path when folder is None."""
     name = os.fspath(name)
     if folder is None:
+        if ":" in os.path.splitdrive(os.path.abspath(name))[1]:
+            raise OSError(errno.EINVAL, os.strerror(errno.EINVAL), name)  # a stream hidden in another file
         target = "\\??\\" + _extended(name)[4:]
     elif not name or name in (".", "..") or any(sign in name for sign in "\\/:\0"):
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), name)  # no file can have this name
@@ -840,11 +841,22 @@ def exclusive_port(sock):
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
 
 
+def which(name, path=None):
+    """Where a program is installed, or None. Unlike shutil.which this never takes a file of the current
+    folder, where Windows looks first: that may be a project, and others may write in it."""
+    endings = [""] if os.path.splitext(name)[1] else os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep)
+    for folder in (os.environ.get("PATH", "") if path is None else os.fspath(path)).split(os.pathsep):
+        folder = folder.strip('"')
+        for ending in endings if os.path.isabs(folder) else ():
+            if os.path.isfile(os.path.join(folder, name + ending)):
+                return os.path.join(folder, name + ending)
+    return None
+
+
 def find_aside():
     """The Aside CLI of this computer, or None: aside.exe on PATH, else where its installer puts it."""
     folder = os.environ.get("ASIDE_CLI_INSTALL_DIR") or os.path.join(os.environ.get("LOCALAPPDATA", ""), "Aside", "CLI")
-    found = shutil.which("aside.exe") or shutil.which("aside.exe", path=os.path.join(folder, "current"))
-    return os.path.abspath(found) if found else None
+    return which("aside.exe") or which("aside.exe", os.path.join(folder, "current"))
 
 
 def _registered(program):
@@ -860,7 +872,7 @@ def _registered(program):
 def find_chromium():
     """An installed Chromium or Google Chrome, else Microsoft Edge, or None."""
     for program in ("chrome.exe", "chromium.exe", "msedge.exe"):
-        for path in (*_registered(program), shutil.which(program)):
+        for path in (*_registered(program), which(program)):
             if path and os.path.isfile(path):
                 return os.path.abspath(path)
     return None
@@ -869,7 +881,7 @@ def find_chromium():
 def _python():
     """How a person calls this interpreter: by its short name when that reaches this very one."""
     for name in ("python", "python3"):
-        found = shutil.which(name)
+        found = which(name)
         with contextlib.suppress(OSError):
             if found and os.path.samefile(found, sys.executable):
                 return name

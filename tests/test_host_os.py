@@ -282,6 +282,13 @@ class FolderTests(HostCase):
             self.assertEqual([path.name for path in self.outside.iterdir()], ["secret.md"])
             for name in ("nul", "NUL.txt", "com1.md", "aux.tar.gz", "con .txt"):
                 self.assertFalse(host_os.usable_name(name), name)
+            with self.assertRaises(OSError):  # an absolute path does not reach into another file either
+                host_os.create_private(self.outside / "secret.md:note")
+            # The checks of a name go by its letters. No other letter opens a file spelled with these.
+            (self.folder / "kis.md").touch()
+            for name in ("k\u0131s.md", "ki\u017f.md", "\u212ais.md"):
+                with self.subTest(name=ascii(name)), self.assertRaises(FileNotFoundError):
+                    self.read(name)
         for name in ("null.txt", "console.md", "com10.txt", "설명.md"):
             self.assertTrue(host_os.usable_name(name), name)
 
@@ -316,10 +323,12 @@ class FolderTests(HostCase):
         finally:
             os.close(fd)
         if WINDOWS:
-            listed = subprocess.run(["icacls", str(self.folder / "next")], capture_output=True, check=True).stdout
-            before = subprocess.run(["icacls", str(self.folder / "shared.md")], capture_output=True, check=True).stdout
-            self.assertEqual(listed.split(b"next", 1)[1].split(b"\r\n\r\n")[0],
-                             before.split(b"shared.md", 1)[1].split(b"\r\n\r\n")[0])
+            def entries(name):  # after the path, one per line, indented by the length of that path
+                listed = subprocess.run(["icacls", str(self.folder / name)], capture_output=True, check=True).stdout
+                return listed.split(os.fsencode(name), 1)[1].split(b"\r\n\r\n")[0].split()
+
+            self.assertIn(b"Everyone:(R)", entries("shared.md"))
+            self.assertEqual(entries("next"), entries("shared.md"))
         else:
             self.assertEqual((self.folder / "next").stat().st_mode & 0o777, 0o644)
 
@@ -492,6 +501,25 @@ class ProcessTests(HostCase):
             with self.assertRaises(OSError):
                 other.bind(mine.getsockname())
 
+    def test_a_restarted_server_gets_its_port_back(self):
+        def serve(port):
+            listener = socket.socket()
+            self.addCleanup(listener.close)
+            host_os.exclusive_port(listener)
+            listener.bind(("127.0.0.1", port))
+            listener.listen()
+            return listener
+
+        listener = serve(0)
+        port = listener.getsockname()[1]
+        with socket.create_connection(("127.0.0.1", port), 10) as client:
+            answer, _ = listener.accept()
+            answer.sendall(b"bye")
+            answer.close()  # the server closes first, so its side of the connection lingers
+            self.assertEqual(client.makefile("rb").read(), b"bye")
+        listener.close()
+        self.assertEqual(serve(port).getsockname()[1], port)
+
 
 class ComputerTests(HostCase):
     def test_redirected_text_is_utf8_whatever_the_code_page(self):
@@ -551,6 +579,25 @@ class ComputerTests(HostCase):
                             subprocess.run([*shell, line], capture_output=True, timeout=60))
                     self.assertEqual(done.returncode, 0, (line, done.stderr))
                     self.assertEqual(support.loads(done.stdout.decode("ascii")), ["manage", "--home", str(self.temp)])
+
+    def test_a_program_in_the_current_folder_is_not_run_for_an_installed_one(self):
+        self.addCleanup(os.chdir, os.getcwd())
+        project, installed = self.temp / "project", self.temp / "installed"
+        endings = (".cmd", ".exe") if WINDOWS else ("",)
+        for folder in (project, installed):
+            folder.mkdir()
+        for ending in endings:
+            shutil.copyfile(sys.executable, project / ("tool2api" + ending))
+            (project / ("tool2api" + ending)).chmod(0o755)
+        os.chdir(project)
+        with mock.patch.dict(os.environ, {"PATH": str(installed)}):
+            self.assertIsNone(host_os.which("tool2api"))
+            shutil.copyfile(sys.executable, installed / ("tool2api" + endings[-1]))
+            (installed / ("tool2api" + endings[-1])).chmod(0o755)
+            self.assertEqual(os.path.normcase(host_os.which("tool2api")),
+                             os.path.normcase(installed / ("tool2api" + endings[-1])))
+        self.assertEqual(os.path.normcase(host_os.which("tool2api", installed)),
+                         os.path.normcase(installed / ("tool2api" + endings[-1])))
 
     def test_programs_are_found_where_the_system_says(self):
         found = host_os.find_chromium()

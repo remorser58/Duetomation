@@ -22,7 +22,7 @@ __all__ = [
     "find_aside", "find_chromium", "folder_lock", "launcher", "link", "locked", "mkdir", "on_stop", "open", "plain",
     "private_directory", "project_root", "read_private", "readable", "rename_new", "replace", "replace_file",
     "rmdir", "scandir", "stat", "sync_folder", "top", "unlink", "usable_name", "utf8_streams", "wait_for_stop",
-    "write_pipe",
+    "which", "write_pipe",
 ]
 
 
@@ -322,6 +322,11 @@ def utf8_streams():
 def exclusive_port(sock):
     """Before bind: this listener owns its port, and may take over one it closed a moment ago."""
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+
+def which(name, path=None):
+    """Where a program is installed, or None."""
+    return shutil.which(name, path=path)
 
 
 def _executable(candidates):
