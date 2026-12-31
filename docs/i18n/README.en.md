@@ -4,23 +4,47 @@
 
 This page is a project overview, not a complete translation. Follow the linked primary documentation (`README.md`, `API.md`, and `OPERATIONS.md`) for detailed commands and current behavior.
 
-Duetomation (Duet2api, also known in Korean as `듓동화`, `듓쫀쿠`, or `듓2api`) is a zero-dependency Python gateway for Claude Duet that provides a local OpenAI-compatible HTTP API, CLI, and stdio MCP server on macOS and Linux.
+Duetomation (Duet2api, also known in Korean as `듓동화`, `듓쫀쿠`, or `듓2api`) is a Python gateway for Claude Duet that provides a local OpenAI-compatible HTTP API, CLI, and stdio MCP server on Windows, macOS and Linux.
 
 ## What it provides
 
-- **Duet2api local HTTP gateway (`python3 duet2api.py`)**: Serves loopback `/v1/models`, `/v1/chat/completions`, and `/v1/responses` on `http://127.0.0.1:8087/v1` with model IDs `duet2api` and `duetomation`, backed by isolated per-account browser pools.
-- **Connector, CLI, and stdio MCP (`client.py`)**: Supports multi-worker connector dispatch, local stdio MCP integration, and bounded workspace read/search/edit/command tools ([WORKSPACE.md](../../WORKSPACE.md)).
+- **Duet2api local HTTP gateway (`duet2api.py`)** — Serves `/v1/models`, `/v1/chat/completions`, and `/v1/responses` on `http://127.0.0.1:8087/v1` with model IDs `duet2api` and `duetomation`, backed by isolated per-account browser pools.
+- **Connector, CLI and stdio MCP (`client.py`)** — Dispatch jobs across multiple workers and grant access to [workspace tools](../../WORKSPACE.md) for reading, searching, editing and running confined commands.
 
 ## Getting started
 
-Requires Python 3.10+ on macOS or Linux (no external Python server packages required), plus Node.js 22+ and Chrome or Chromium for browser mode. Run `python3 duet2api.py` from the repository root for interactive setup, or automate with `setup --url "https://claude.ai/duet/chan_YOUR_PRIVATE_CHANNEL"`, `login`, `allow-claude-plan` (explicit owner approval on a local terminal), and `serve`. Local owner requests authenticate with `~/.duetomation/owner.key`.
+Install Python 3.10+ on Windows, macOS or Linux. The server needs no third-party Python packages. Browser mode also requires Node.js 22+, even with Aside. For a dedicated browser profile, install Chrome or Chromium. On Windows you can also use Microsoft Edge.
+
+**Windows** — Open PowerShell in the repository root or extracted release folder. The first line sets UTF-8 for native program pipelines in this session.
+
+```powershell
+$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+python --version
+node --version
+python duet2api.py
+```
+
+**macOS and Linux** — Run `python3 duet2api.py` in the same folder. For the commands below, use `python` on Windows and `python3` on macOS and Linux.
+
+Follow the interactive prompts, or append each subcommand to `python duet2api.py` or `python3 duet2api.py` to skip the menu. Run `setup --url "https://claude.ai/duet/chan_YOUR_PRIVATE_CHANNEL"` with your own channel URL, then `login`. Sign in on the official page and press Ctrl+C in the terminal to finish login. Only the owner can run `allow-claude-plan` and confirm shared plan use in a local terminal. Start the server with `serve`.
+
+The owner key is stored at `~/.duetomation/owner.key`. Let the gateway create its private state directory outside the source tree. On Windows, the ACL for `$HOME\.duetomation` limits access to your account, SYSTEM and Administrators. On macOS and Linux use `0700` for the directory and `0600` for the key.
+
+**Optional CLI** — With the server running, open another PowerShell window in the same folder and set UTF-8 as above. This installs `duet.cmd` and runs it by the returned path.
+
+```powershell
+$launcher = (python -B duet2cli.py install-cli --json | ConvertFrom-Json).path
+& $launcher status --json
+```
+
+On macOS and Linux, `python3 -B duet2cli.py install-cli --json` installs `~/.local/bin/duet` by default.
 
 ## Support and limits
 
-- Supports macOS and Linux only (Windows is not supported).
-- Requires a **private single-owner Duet channel** (refuses shared channels or pre-existing web UI drafts), and the **shared subscription billing gate starts blocked** until explicitly approved on a local terminal (`python3 -B duet2api.py allow-claude-plan`).
-- Browser mode uses dedicated isolated profiles (without importing personal browser cookies) and routes exclusively to Claude Duet.
-- Completed text replies are buffered and returned as JSON or SSE (not live token streaming). Tool calling, image inputs, token usage reporting, and server-chained `previous_response_id` are rejected up front.
+- Connector file tools work on all three systems with a per-job grant. Confined command execution (`--allow-write --allow-exec`) is available only on macOS with a working sandbox.
+- A **private, single-owner Duet channel** is required. A shared channel or an unsent web draft blocks sending. Shared Claude plan use starts blocked.
+- Browser mode sends requests only to Claude Duet. Dedicated profiles are isolated and never import personal browser cookies. You can also use an existing Aside profile on Windows, macOS or Linux. Keep the profile window open and use `setup --aside-profile ID` with an ID from `aside host profiles`. Reusing an existing Chrome profile via `--chrome-profile` requires Apple Events on macOS.
+- Completed replies are returned as JSON or buffered SSE. There is no live token streaming or usage count. Tool calls, image inputs and server-side chaining with `previous_response_id` are rejected before dispatch.
 
 ## Frequently asked questions
 
@@ -30,7 +54,7 @@ Yes. Point any OpenAI-compatible client to `base_url="http://127.0.0.1:8087/v1"`
 
 ### Why is `allow-claude-plan` required before serving browser requests?
 
-The shared subscription gate starts blocked by policy. Only explicit owner confirmation in a local terminal (`python3 -B duet2api.py allow-claude-plan`) enables dispatching requests through a shared Claude subscription; requests and connector tools cannot enable it.
+Only the owner can authorize shared Claude plan usage. Run `python -B duet2api.py allow-claude-plan` on Windows or `python3 -B duet2api.py allow-claude-plan` on macOS and Linux, then confirm in the local terminal. API requests and connector tools cannot change this policy.
 
 ## Documentation & Related repositories
 

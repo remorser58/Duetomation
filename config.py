@@ -7,6 +7,8 @@ import re
 import sys
 
 from ledger import VERSION
+import api_product
+import host_os
 import omp_profile
 from worker import catalog, GUIDE
 
@@ -16,7 +18,7 @@ def omp():
     return {"mcpServers":{"duetomation":{
         "command":sys.executable,
         "args":["-B",str(Path(__file__).resolve().with_name("client.py")),"mcp"],
-        "env":{"DUETOMATION_HOME":str(home), "DUETOMATION_PORT":os.getenv("DUETOMATION_PORT","8087")}
+        "env":{"DUETOMATION_HOME":str(home), "DUETOMATION_PORT":api_product.owner_port(home)}
     }}}
 
 
@@ -54,6 +56,7 @@ def connector(host, workspace="none", skills=False):
 
 
 if __name__ == "__main__":
+    host_os.utf8_streams()
     ap = argparse.ArgumentParser()
     commands = ap.add_subparsers(dest="target",required=True)
     commands.add_parser("omp")
